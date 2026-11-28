@@ -1,0 +1,276 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Sistema de Turnos UNICA: API FastAPI en AWS Lambda (con URL propia, sin API Gateway),
+  una tabla DynamoDB y el reinicio diario de la demo. Todo dentro del nivel gratuito
+  PERMANENTE de AWS, sin consumir créditos. Se despliega con "python infra/desplegar.py crear".
+
+Parameters:
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Clave para firmar los JWT (la genera infra/desplegar.py; nunca va al repo).
+  CorsOrigins:
+    Type: String
+    Default: https://sistema-turnos-unica.vercel.app
+    Description: Orígenes permitidos por CORS, separados por coma.
+
+Resources:
+  # ---------- Datos ----------
+  # Capacidad fija (no "on-demand"): el nivel gratuito permanente cubre 25 RCU + 25 WCU por
+  # cuenta. Esta tabla usa 8+4 de cada una. Si alguien abusa, DynamoDB frena en vez de cobrar.
+  # Sin backups continuos (PITR) ni streams: esos sí cobran.
+  Tabla:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: turnos-unica
+      BillingMode: PROVISIONED
+      ProvisionedThroughput: { ReadCapacityUnits: 8, WriteCapacityUnits: 8 }
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: activos
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+          ProvisionedThroughput: { ReadCapacityUnits: 4, WriteCapacityUnits: 4 }
+      TimeToLiveSpecification: { AttributeName: expira, Enabled: true }
+
+  # ---------- API ----------
+  Registros:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/turnos-unica-api
+      RetentionInDays: 7
+
+  Rol:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: turnos-unica-tabla-y-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                Resource:
+                  - !GetAtt Tabla.Arn
+                  - !Sub "${Tabla.Arn}/index/*"
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${Registros.Arn}:*"
+
+  Funcion:
+    Type: AWS::Lambda::Function
+    DependsOn: Registros
+    Properties:
+      FunctionName: turnos-unica-api
+      Runtime: python3.13
+      Architectures: [x86_64]
+      Handler: lambda_function.handler
+      Role: !GetAtt Rol.Arn
+      MemorySize: 512
+      Timeout: 120 # el reinicio diario de la demo tarda ~1 min; la API responde en milisegundos
+      Environment:
+        Variables:
+          TABLA: !Ref Tabla
+          JWT_SECRET: !Ref JwtSecret
+          CORS_ORIGINS: !Ref CorsOrigins
+          ENTORNO: produccion
+          MODO_DEMO: "true"
+      # El código real (backend/ empaquetado) lo sube infra/desplegar.py después de crear la pila.
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              return {"statusCode": 503, "body": '{"detail": "Actualizando, vuelve en un minuto"}'}
+
+  Url:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt Funcion.Arn
+      AuthType: NONE # API pública: la protección son los JWT, los roles y el rate limit
+      # Sin Cors aquí: lo resuelve FastAPI (CORSMiddleware) con la misma lista de orígenes.
+
+  PermisoUrl:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Funcion
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  PermisoInvocarUrl:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Funcion
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+  # ---------- Reinicio diario de la demo (4:00 am de Perú) ----------
+  ReinicioDiario:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: turnos-unica-reinicio-demo
+      ScheduleExpression: cron(0 9 * * ? *)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt Funcion.Arn
+          Id: reiniciar-demo
+          Input: '{"accion": "reiniciar-demo"}'
+
+  PermisoReinicio:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Funcion
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReinicioDiario.Arn
+
+  # ---------- Freno de emergencia (gratis) ----------
+  # La URL es pública: quien la conozca puede llamarla sin parar. Si hay demasiadas llamadas,
+  # una alarma despierta a una Lambda chica que pone la concurrencia de la API en 0: AWS
+  # rechaza las llamadas antes de ejecutarlas y esas no se cobran. Cada día, antes del
+  # reinicio de la demo, el freno se suelta solo (o con "python infra/desplegar.py reactivar").
+  # Tope sin frenar: 1.300 llamadas por hora = 936.000 al mes, bajo el millón gratis de Lambda.
+  # Costo: 0 (dos alarmas de las 10 gratis, métricas básicas gratis).
+  RegistrosFreno:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/turnos-unica-freno
+      RetentionInDays: 7
+
+  RolFreno:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: turnos-unica-freno
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Solo puede cambiar la concurrencia de la API, nada más
+              - Effect: Allow
+                Action: [lambda:PutFunctionConcurrency, lambda:DeleteFunctionConcurrency]
+                Resource: !GetAtt Funcion.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${RegistrosFreno.Arn}:*"
+
+  Freno:
+    Type: AWS::Lambda::Function
+    DependsOn: RegistrosFreno
+    Properties:
+      FunctionName: turnos-unica-freno
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt RolFreno.Arn
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          FUNCION: !Ref Funcion
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+
+          cliente = boto3.client("lambda")
+
+          def handler(evento, contexto):
+              funcion = os.environ["FUNCION"]
+              if evento.get("accion") == "reactivar":
+                  cliente.delete_function_concurrency(FunctionName=funcion)
+                  return {"reactivada": True}
+              estado = (evento.get("alarmData") or {}).get("state", {}).get("value")
+              if estado != "ALARM":
+                  return {"frenada": False, "estado": estado}
+              cliente.put_function_concurrency(FunctionName=funcion, ReservedConcurrentExecutions=0)
+              print("API frenada por la alarma", (evento.get("alarmData") or {}).get("alarmName"))
+              return {"frenada": True}
+
+  # Ataque rápido: más de 500 llamadas en 5 minutos
+  AlarmaRapida:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: turnos-unica-demasiadas-llamadas-5min
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref Funcion }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 500
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!GetAtt Freno.Arn]
+
+  # Ataque lento y constante: más de 1.300 llamadas en una hora
+  AlarmaLenta:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: turnos-unica-demasiadas-llamadas-1h
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref Funcion }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!GetAtt Freno.Arn]
+
+  PermisoAlarmas:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Freno
+      Action: lambda:InvokeFunction
+      Principal: lambda.alarms.cloudwatch.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # Suelta el freno cada día 10 minutos antes del reinicio de la demo.
+  ReactivacionDiaria:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: turnos-unica-soltar-freno
+      ScheduleExpression: cron(50 8 * * ? *)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt Freno.Arn
+          Id: reactivar
+          Input: '{"accion": "reactivar"}'
+
+  PermisoReactivacion:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Freno
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ReactivacionDiaria.Arn
+
+Outputs:
+  ApiUrl:
+    Description: URL pública de la API (va en VITE_API_URL del frontend en Vercel)
+    Value: !GetAtt Url.FunctionUrl
