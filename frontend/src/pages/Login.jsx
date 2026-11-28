@@ -9,6 +9,23 @@ import { useAuth } from "@/context/AuthContext"
 // A dónde entra cada rol después de loguearse.
 const destinoPorRol = (rol) => (rol === "administrativo" ? "/atencion" : "/turnos")
 
+// Cuentas públicas de la demo. Solo se muestran si el backend dice que está
+// en modo demo (ahí crear cuentas está bloqueado y los datos se reinician).
+const CUENTAS_DEMO = [
+  {
+    rol: "Alumno",
+    detalle: "Saca un turno y sigue su lugar en la cola",
+    email: "alumno@demo.test",
+    password: "DemoAlumno2026",
+  },
+  {
+    rol: "Administrativo",
+    detalle: "Atiende la ventanilla, ve reportes y auditoría",
+    email: "admin@demo.test",
+    password: "DemoAdmin2026",
+  },
+]
+
 export default function Login() {
   const navigate = useNavigate()
   const { usuario, iniciarSesion } = useAuth()
@@ -17,21 +34,29 @@ export default function Login() {
   const [password, setPassword] = useState("")
   const [error, setError] = useState(null)
   const [cargando, setCargando] = useState(false)
+  const [esDemo, setEsDemo] = useState(false)
 
   // Si ya hay sesión (o se restauró de localStorage), no mostramos el login.
   useEffect(() => {
     if (usuario) navigate(destinoPorRol(usuario.rol), { replace: true })
   }, [usuario, navigate])
 
-  async function manejarEnvio(e) {
-    e.preventDefault()
+  // Al abrir el login se "despierta" el backend (AWS Lambda) mientras la
+  // persona escribe, y se averigua si es la demo pública.
+  useEffect(() => {
+    api("/")
+      .then((datos) => setEsDemo(Boolean(datos?.demo)))
+      .catch(() => {})
+  }, [])
+
+  async function ingresar(correo, clave) {
     if (cargando) return
     setError(null)
     setCargando(true)
     try {
       const datos = await api("/auth/login", {
         metodo: "POST",
-        cuerpo: { email, password },
+        cuerpo: { email: correo, password: clave },
       })
       iniciarSesion(datos.token, datos.usuario)
       navigate(destinoPorRol(datos.usuario.rol), { replace: true })
@@ -42,6 +67,17 @@ export default function Login() {
     } finally {
       setCargando(false)
     }
+  }
+
+  function manejarEnvio(e) {
+    e.preventDefault()
+    ingresar(email, password)
+  }
+
+  function entrarComo(cuenta) {
+    setEmail(cuenta.email)
+    setPassword(cuenta.password)
+    ingresar(cuenta.email, cuenta.password)
   }
 
   return (
@@ -149,10 +185,38 @@ export default function Login() {
               {cargando ? "Ingresando…" : "Ingresar"}
             </Button>
 
-            <p className="text-xs text-text-dark/45 pt-2">
-              Las cuentas las entrega la oficina de servicios académicos.
-              No hay registro público.
-            </p>
+            {esDemo ? (
+              <section aria-labelledby="titulo-demo" className="pt-6">
+                <h3 id="titulo-demo" className="text-xs font-semibold uppercase tracking-wider text-brand mb-3">
+                  Demo pública · entra con un clic
+                </h3>
+                <div className="grid gap-2">
+                  {CUENTAS_DEMO.map((cuenta) => (
+                    <button
+                      key={cuenta.email}
+                      type="button"
+                      disabled={cargando}
+                      onClick={() => entrarComo(cuenta)}
+                      className="text-left rounded-md border border-brand/25 bg-white/70 px-3 py-2.5 transition-colors hover:border-brand hover:bg-white disabled:opacity-60"
+                    >
+                      <span className="block text-sm font-semibold text-text-dark">
+                        {cuenta.rol}
+                        <span className="font-normal text-text-dark/50"> · {cuenta.email}</span>
+                      </span>
+                      <span className="block text-xs text-text-dark/60">{cuenta.detalle}</span>
+                    </button>
+                  ))}
+                </div>
+                <p className="text-xs text-text-dark/45 pt-3">
+                  Los datos son ficticios y se reinician cada día.
+                </p>
+              </section>
+            ) : (
+              <p className="text-xs text-text-dark/45 pt-2">
+                Las cuentas las entrega la oficina de servicios académicos.
+                No hay registro público.
+              </p>
+            )}
           </form>
         </div>
       </div>
