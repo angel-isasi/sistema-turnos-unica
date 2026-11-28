@@ -3,7 +3,8 @@
     python infra/desplegar.py crear       crea o actualiza la pila, sube el código y carga la demo
     python infra/desplegar.py codigo      solo vuelve a empaquetar y subir el código
     python infra/desplegar.py reiniciar   reinicia los datos de la demo ahora
-    python infra/desplegar.py estado      muestra la URL, si responde y si el freno está activo
+    python infra/desplegar.py estado      muestra la URL, si responde, el freno y los costos
+    python infra/desplegar.py costos      gasto real del mes y consumo del nivel gratuito
     python infra/desplegar.py reactivar   suelta el freno de emergencia (ver infra/plantilla.yaml)
     python infra/desplegar.py borrar      borra todo (tabla incluida)
 
@@ -133,6 +134,34 @@ def estado():
                        "--query", "ReservedConcurrentExecutions", "--output", "text")
     frenada = concurrencia == "0"
     print("Freno de emergencia:", "ACTIVO (usa 'reactivar')" if frenada else "sin activar")
+    print()
+    costos()
+
+
+def costos():
+    """Gasto real del mes y consumo del nivel gratuito. Usa solo APIs gratis
+    (Budgets y Free Tier); Cost Explorer cobra USD 0,01 por consulta."""
+    cuenta = aws("sts", "get-caller-identity", "--query", "Account", "--output", "text")
+    presupuestos = json.loads(aws("budgets", "describe-budgets", "--account-id", cuenta,
+                                  "--output", "json")).get("Budgets", [])
+    if not presupuestos:
+        print("AVISO: no hay ningún presupuesto con alerta de gasto en la cuenta.")
+    for p in presupuestos:
+        gasto = p.get("CalculatedSpend", {})
+        real = float(gasto.get("ActualSpend", {}).get("Amount", 0))
+        pronostico = float(gasto.get("ForecastedSpend", {}).get("Amount", 0))
+        print(f"Presupuesto '{p['BudgetName']}': gastado USD {real:.2f}, "
+              f"pronóstico del mes USD {pronostico:.2f}")
+        if real > 0:
+            print("  ¡ATENCIÓN! Hay gasto real este mes.")
+
+    usos = json.loads(aws("freetier", "get-free-tier-usage", "--output", "json"))["freeTierUsages"]
+    print("\nNivel gratuito (pronóstico del mes / límite):")
+    for u in sorted(usos, key=lambda u: -u["forecastedUsageAmount"] / (u["limit"] or 1)):
+        porcentaje = 100 * u["forecastedUsageAmount"] / (u["limit"] or 1)
+        if porcentaje >= 1:
+            marca = "  <-- cerca del límite" if porcentaje >= 80 else ""
+            print(f"  {porcentaje:5.1f}%  {u['service']} · {u['usageType']}{marca}")
 
 
 def reactivar():
@@ -148,7 +177,7 @@ def borrar():
 
 COMANDOS = {
     "crear": crear, "codigo": subir_codigo, "reiniciar": reiniciar,
-    "estado": estado, "reactivar": reactivar, "borrar": borrar,
+    "estado": estado, "costos": costos, "reactivar": reactivar, "borrar": borrar,
 }
 
 if __name__ == "__main__":
