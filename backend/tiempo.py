@@ -2,8 +2,9 @@
 # Utilidades de fecha y hora.
 #
 # Convención: las fechas se guardan como texto ISO 8601 en UTC con ancho fijo
-# ("2026-11-28T15:04:05.123456Z"). Así el orden alfabético es el orden
-# cronológico y sirven directo como clave de ordenamiento en DynamoDB.
+# y milisegundos ("2026-11-28T15:04:05.123Z"). Así el orden alfabético es el
+# orden cronológico, sirven directo como clave de ordenamiento en DynamoDB y
+# cualquier navegador las entiende con new Date(...).
 #
 # Para agrupar por día se usa la hora de Perú (UTC-5, sin horario de verano):
 # un turno emitido a las 8 pm en Ica ya cae en el día UTC siguiente.
@@ -19,7 +20,8 @@ def ahora() -> datetime:
 
 
 def a_texto(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime(FORMATO)
+    utc = dt.astimezone(timezone.utc)
+    return f"{utc:%Y-%m-%dT%H:%M:%S}.{utc.microsecond // 1000:03d}Z"
 
 
 def de_texto(texto: str) -> datetime:
