@@ -16,7 +16,7 @@ import ConfirmarDialogo from "@/components/ConfirmarDialogo"
 import { api } from "@/lib/api"
 import { horaCorta } from "@/lib/formato"
 
-const REFRESCO_MS = 4000
+const REFRESCO_MS = 8000
 const VENTANILLAS = [1, 2, 3, 4]
 
 // "2:14" desde un instante ISO, actualizado cada segundo.

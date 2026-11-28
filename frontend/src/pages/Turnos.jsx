@@ -13,7 +13,7 @@ import EstadoErrorCarga from "@/components/EstadoErrorCarga"
 import { api } from "@/lib/api"
 import { fechaLarga } from "@/lib/formato"
 
-const REFRESCO_MS = 5000
+const REFRESCO_MS = 10000
 
 function FilasCargando({ filas = 4 }) {
   return (
@@ -42,14 +42,11 @@ export default function Turnos() {
 
   const cargar = useCallback(async () => {
     try {
-      const [listaServicios, colaViva, mio] = await Promise.all([
-        api("/servicios"),
-        api("/turnos?estado=encola,llamado"),
-        api("/turnos/mio"),
-      ])
-      setServicios(listaServicios)
-      setCola(colaViva)
-      setTurno(mio)
+      // Una sola llamada trae servicios, cola en vivo y el turno propio.
+      const panel = await api("/turnos/panel")
+      setServicios(panel.servicios)
+      setCola(panel.cola)
+      setTurno(panel.mio)
       setErrorCarga(null)
     } catch (err) {
       setErrorCarga(err.message)
