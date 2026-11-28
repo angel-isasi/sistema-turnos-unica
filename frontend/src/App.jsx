@@ -1,6 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom"
 import { AuthProvider } from "@/context/AuthContext"
 import RutaProtegida from "@/components/RutaProtegida"
+import AvisoServidor from "@/components/AvisoServidor"
 import Login from "@/pages/Login"
 import AppLayout from "@/components/AppLayout"
 import Turnos from "@/pages/Turnos"
@@ -33,6 +34,7 @@ function App() {
 
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        <AvisoServidor />
       </AuthProvider>
     </BrowserRouter>
   )
