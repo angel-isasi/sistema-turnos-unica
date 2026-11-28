@@ -1,134 +1,102 @@
 # routes_reportes.py
 # Métricas de gestión — solo administrativos.
-# Todo se calcula con agregaciones SQL reales (COUNT, AVG, GROUP BY) sobre
-# turnos y atenciones; nada de datos inventados.
+# Todo sale de los turnos reales del período (conteos y promedios de tiempos
+# de espera y de atención); nada de datos inventados.
+
+from collections import defaultdict
+from statistics import mean
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, text
-from sqlalchemy.orm import Session
 
-from database import get_db
-from models import Atencion, Servicio, Turno, Usuario
+import repositorio
 from seguridad import solo_administrativo
-from tiempo import fecha_peru, inicio_dia_peru
+from tiempo import a_texto, de_texto, fecha_peru, inicio_dia_peru, segundos_entre
 
 router = APIRouter(prefix="/reportes", tags=["Reportes"])
 
 # Rango -> cuántos días hacia atrás cubre (0 = solo hoy)
 RANGOS = {"hoy": 0, "semana": 6, "mes": 29}
-
-# TIMESTAMPDIFF(SECOND, a, b) espera la unidad como palabra clave.
-SEGUNDOS = text("SECOND")
+DIAS_GRAFICO = 5
 
 
-def _minutos(segundos) -> int:
-    return 0 if segundos is None else round(float(segundos) / 60)
+def _minutos(segundos: list[float]) -> int:
+    return round(mean(segundos) / 60) if segundos else 0
+
+
+def _espera(t: dict) -> float | None:
+    """Segundos entre la emisión y el llamado a ventanilla."""
+    return segundos_entre(t["creado_en"], t["llamado_en"]) if t.get("llamado_en") else None
+
+
+def _atencion(t: dict) -> float | None:
+    """Segundos que el turno pasó en ventanilla."""
+    if t.get("llamado_en") and t.get("cerrado_en"):
+        return segundos_entre(t["llamado_en"], t["cerrado_en"])
+    return None
 
 
 @router.get("/resumen")
-def resumen(
-    rango: str = "hoy",
-    db: Session = Depends(get_db),
-    _admin: Usuario = Depends(solo_administrativo),
-):
+def resumen(rango: str = "hoy", _admin: dict = Depends(solo_administrativo)):
     if rango not in RANGOS:
         raise HTTPException(status_code=422, detail="Rango inválido: hoy, semana o mes")
 
-    desde = inicio_dia_peru(RANGOS[rango])
+    desde = a_texto(inicio_dia_peru(RANGOS[rango]))
+    hoy = a_texto(inicio_dia_peru(0))
+    ayer = a_texto(inicio_dia_peru(1))
 
-    # ---- Tarjetas: COUNT por estado dentro del rango --------------------
-    por_estado = dict(
-        db.query(Turno.estado, func.count(Turno.id))
-        .filter(Turno.creado_en >= desde)
-        .group_by(Turno.estado)
-        .all()
-    )
-    emitidos = sum(por_estado.values())
-    atendidos = por_estado.get("atendido", 0)
-    cancelados = por_estado.get("cancelado", 0)
+    # Una sola lectura cubre el rango, el gráfico de 5 días y el día de ayer.
+    base = min(desde, a_texto(inicio_dia_peru(DIAS_GRAFICO - 1)), ayer)
+    todos = repositorio.turnos_desde(base)
+    en_rango = [t for t in todos if t["creado_en"] >= desde]
 
-    # Emitidos de ayer, para la nota comparativa de la primera tarjeta.
-    emitidos_ayer = (
-        db.query(func.count(Turno.id))
-        .filter(
-            Turno.creado_en >= inicio_dia_peru(1),
-            Turno.creado_en < inicio_dia_peru(0),
-        )
-        .scalar()
-    )
+    # ---- Tarjetas ------------------------------------------------------
+    por_estado = defaultdict(int)
+    for t in en_rango:
+        por_estado[t["estado"]] += 1
+    emitidos_ayer = sum(1 for t in todos if ayer <= t["creado_en"] < hoy)
 
-    # ---- Promedios: AVG de espera (emisión -> llamado) y de atención ----
-    espera_seg = (
-        db.query(func.avg(func.timestampdiff(SEGUNDOS, Turno.creado_en, Atencion.inicio)))
-        .select_from(Atencion)
-        .join(Turno, Atencion.turno_id == Turno.id)
-        .filter(Turno.creado_en >= desde)
-        .scalar()
-    )
-    atencion_seg = (
-        db.query(func.avg(func.timestampdiff(SEGUNDOS, Atencion.inicio, Atencion.fin)))
-        .select_from(Atencion)
-        .join(Turno, Atencion.turno_id == Turno.id)
-        .filter(Atencion.fin.isnot(None), Turno.creado_en >= desde)
-        .scalar()
-    )
+    esperas = [s for s in map(_espera, en_rango) if s is not None]
+    atenciones = [s for s in map(_atencion, en_rango) if s is not None]
 
-    # ---- Gráfico: GROUP BY día (hora de Perú) de los últimos 5 días -----
-    # DATE_SUB corre la hora UTC a hora de Perú antes de agrupar por fecha.
-    dia_peru = func.date(func.date_sub(Turno.creado_en, text("INTERVAL 5 HOUR")))
-    filas_dia = (
-        db.query(dia_peru, Turno.estado, func.count(Turno.id))
-        .filter(Turno.creado_en >= inicio_dia_peru(4))
-        .group_by(dia_peru, Turno.estado)
-        .all()
-    )
-    conteo_por_dia: dict[str, dict] = {}
-    for fecha, estado, cantidad in filas_dia:
-        dia = conteo_por_dia.setdefault(str(fecha), {"emitidos": 0, "atendidos": 0})
-        dia["emitidos"] += cantidad
-        if estado == "atendido":
-            dia["atendidos"] += cantidad
-
+    # ---- Gráfico: emitidos y atendidos por día (hora de Perú) ---------
+    conteo_por_dia = defaultdict(lambda: {"emitidos": 0, "atendidos": 0})
+    for t in todos:
+        dia = conteo_por_dia[fecha_peru(de_texto(t["creado_en"]))]
+        dia["emitidos"] += 1
+        if t["estado"] == "atendido":
+            dia["atendidos"] += 1
     por_dia = []
-    for dias_atras in range(4, -1, -1):  # del más antiguo a hoy
+    for dias_atras in range(DIAS_GRAFICO - 1, -1, -1):  # del más antiguo a hoy
         fecha = fecha_peru(inicio_dia_peru(dias_atras))
-        conteo = conteo_por_dia.get(fecha, {"emitidos": 0, "atendidos": 0})
-        por_dia.append({"fecha": fecha, **conteo})
+        por_dia.append({"fecha": fecha, **conteo_por_dia[fecha]})
 
-    # ---- Por servicio: COUNT + AVG agrupados, dentro del rango ----------
-    filas_servicio = (
-        db.query(
-            Servicio.nombre,
-            func.count(Atencion.id),
-            func.avg(func.timestampdiff(SEGUNDOS, Turno.creado_en, Atencion.inicio)),
-            func.avg(func.timestampdiff(SEGUNDOS, Atencion.inicio, Atencion.fin)),
-        )
-        .select_from(Atencion)
-        .join(Turno, Atencion.turno_id == Turno.id)
-        .join(Servicio, Turno.servicio_id == Servicio.id)
-        .filter(Turno.estado == "atendido", Turno.creado_en >= desde)
-        .group_by(Servicio.nombre)
-        .order_by(func.count(Atencion.id).desc())
-        .all()
+    # ---- Por servicio: atendidos y tiempos promedio --------------------
+    por_servicio = defaultdict(list)
+    for t in en_rango:
+        if t["estado"] == "atendido":
+            por_servicio[t["servicio"]].append(t)
+    filas_servicio = sorted(
+        (
+            {
+                "servicio": nombre,
+                "atendidos": len(turnos),
+                "esperaMin": _minutos([s for s in map(_espera, turnos) if s is not None]),
+                "atencionMin": _minutos([s for s in map(_atencion, turnos) if s is not None]),
+            }
+            for nombre, turnos in por_servicio.items()
+        ),
+        key=lambda fila: fila["atendidos"],
+        reverse=True,
     )
-    por_servicio = [
-        {
-            "servicio": nombre,
-            "atendidos": int(cantidad),
-            "esperaMin": _minutos(espera),
-            "atencionMin": _minutos(duracion),
-        }
-        for nombre, cantidad, espera, duracion in filas_servicio
-    ]
 
     return {
         "rango": rango,
-        "emitidos": emitidos,
-        "atendidos": atendidos,
-        "cancelados": cancelados,
-        "emitidosAyer": int(emitidos_ayer or 0),
-        "esperaPromedioMin": _minutos(espera_seg),
-        "atencionPromedioMin": _minutos(atencion_seg),
+        "emitidos": len(en_rango),
+        "atendidos": por_estado["atendido"],
+        "cancelados": por_estado["cancelado"],
+        "emitidosAyer": emitidos_ayer,
+        "esperaPromedioMin": _minutos(esperas),
+        "atencionPromedioMin": _minutos(atenciones),
         "porDia": por_dia,
-        "porServicio": por_servicio,
+        "porServicio": filas_servicio,
     }

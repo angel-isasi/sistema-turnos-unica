@@ -1,16 +1,11 @@
 # main.py
-# Punto de entrada del backend. Une todas las piezas:
-#   base de datos -> migraciones -> seguridad -> rutas -> middlewares
-#
-# Variables de entorno que lee (ver .env.example):
-#   DATABASE_URL  conexión MySQL (Railway)
-#   JWT_SECRET    clave para firmar tokens (obligatoria en producción)
-#   CORS_ORIGINS  orígenes permitidos, separados por coma
-#   ENTORNO       "desarrollo" (default) o "produccion"
+# Punto de entrada de la API. Une rutas, auditoría y CORS.
+# En AWS lo ejecuta lambda_function.py; en local, uvicorn (ver dev_local.py).
 
-import os
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-import models
+import config
 import routes_atencion
 import routes_auditoria
 import routes_auth
@@ -18,53 +13,25 @@ import routes_reportes
 import routes_turnos
 import routes_usuarios
 from auditoria_automatica import middleware_auditoria
-from database import engine
-from dotenv import load_dotenv
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from limitador import limitador
-from migraciones import asegurar_columnas
-from slowapi import _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
-
-load_dotenv()
-
-# Crea las tablas que falten y agrega columnas nuevas a las ya existentes.
-models.Base.metadata.create_all(bind=engine)
-asegurar_columnas()
-
-EN_PRODUCCION = os.getenv("ENTORNO", "desarrollo") == "produccion"
-
-# CORS restringido: SOLO los orígenes de esta lista pueden llamar a la API
-# desde un navegador. Nunca usar ["*"] en producción.
-CORS_ORIGINS = [
-    origen.strip()
-    for origen in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
-    if origen.strip()
-]
 
 app = FastAPI(
     title="Sistema de Turnos UNICA",
-    # En producción /docs y /openapi.json se apagan: así nadie del salón
-    # tiene el catálogo de endpoints servido en bandeja para probar.
-    docs_url=None if EN_PRODUCCION else "/docs",
+    # En producción /docs y /openapi.json se apagan: el catálogo de
+    # endpoints no se sirve en bandeja.
+    docs_url=None if config.EN_PRODUCCION else "/docs",
     redoc_url=None,
-    openapi_url=None if EN_PRODUCCION else "/openapi.json",
+    openapi_url=None if config.EN_PRODUCCION else "/openapi.json",
 )
 
-# Rate limiting (slowapi). Las rutas marcadas con @limitador.limit(...)
-# responden 429 cuando una IP se pasa del límite.
-app.state.limiter = limitador
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
-# Middlewares. El de CORS se agrega al final para quedar en la capa más
-# externa y responder los preflight (OPTIONS) antes que todo lo demás.
+# El de CORS se agrega al final para quedar en la capa más externa y
+# responder los preflight (OPTIONS) antes que todo lo demás. Nunca "*".
 app.middleware("http")(middleware_auditoria)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=config.CORS_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["authorization", "content-type"],
+    max_age=86400,
 )
 
 app.include_router(routes_auth.router)
@@ -77,5 +44,6 @@ app.include_router(routes_auditoria.router)
 
 @app.get("/")
 def inicio():
-    """Endpoint de salud: sirve para verificar que el servicio está vivo."""
-    return {"mensaje": "El backend del sistema de turnos está funcionando"}
+    """Salud del servicio. El frontend lo llama al abrir el login para
+    "despertar" la Lambda mientras el usuario escribe."""
+    return {"estado": "ok", "demo": config.MODO_DEMO}
